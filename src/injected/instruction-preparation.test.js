@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from "vitest";
-import { buildHiddenPrefix, planHiddenPrefix, preparePayloadInstructions, mutatePayload } from "./payload-mutator.js";
+import { buildHiddenPrefix, planHiddenPrefix, preparePayloadInstructions, mutatePayload, extractMessageText, setMessageText } from "./payload-mutator.js";
 
 function makeState() {
   return {
@@ -179,5 +179,45 @@ describe("payload instruction planning", () => {
     mutatePayload(input, state, { preview: true });
     expect(state.sessionUserMsgCounts).toBeUndefined();
     expect(state.markInjected).not.toHaveBeenCalled();
+  });
+});
+
+describe("native message content preservation", () => {
+  it("preserves non-text content parts in place while rewriting text", () => {
+    const file = { type: "file", file_id: "fixture-file", text: "metadata" };
+    const image = { type: "image_url", image_url: { url: "fixture" } };
+    const message = { content: [file, { type: "text", text: "hello" }, image, { type: "text", text: "world" }] };
+    expect(extractMessageText(message)).toBe("hello\nworld");
+    setMessageText(message, "updated");
+    expect(message.content).toEqual([file, { type: "text", text: "updated" }, image]);
+    expect(message.content[0]).toBe(file);
+    expect(message.content[2]).toBe(image);
+  });
+
+  it("keeps existing attachments when an inline prefix is due", () => {
+    const state = makeState();
+    state.pendingConfigSync = null;
+    state.pendingQuoteContext = null;
+    state.config.activeCharacter = null;
+    const file = { type: "file", file_id: "fixture-file" };
+    const input = { chat_session_id: "s1", messages: [{ role: "user", content: [
+      { type: "text", text: "hello" }, file,
+    ] }] };
+    mutatePayload(input, state);
+    expect(input.messages[0].content[0].text).toContain("CORE_SYS");
+    expect(input.messages[0].content[1]).toBe(file);
+  });
+
+  it("retains attachments when old settings-transfer text is cleaned from history", () => {
+    const state = makeState();
+    state.pendingConfigSync = null;
+    const file = { type: "file", file_id: "fixture-old" };
+    const input = { chat_session_id: "s1", messages: [
+      { role: "user", content: [{ type: "text", text: "<BDS:CONFIG>old</BDS:CONFIG> hi" }, file] },
+      { role: "assistant", content: "reply" },
+      { role: "user", content: "hello again" },
+    ] };
+    mutatePayload(input, state);
+    expect(input.messages[0].content).toEqual([{ type: "text", text: "hi" }, file]);
   });
 });

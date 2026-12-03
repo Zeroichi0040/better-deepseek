@@ -267,13 +267,15 @@ export function preparePayloadInstructions(payload, state, options = {}) {
   const messages = resolveMessageArray(copy);
   if (messages?.length) stripConfigSyncFromMessages(messages);
   const turn = resolveInstructionTurn(copy, state);
-  const plan = turn.hasText ? buildTurnInstructionPlan(turn, state, options.now) : null;
+  const now = options.now instanceof Date ? new Date(options.now.getTime()) : new Date();
+  const plan = turn.hasText ? buildTurnInstructionPlan(turn, state, now) : null;
   return {
     conversationId: turn.conversationId,
     userMsgCount: turn.userMsgCount,
     isFirstTurn: turn.isFirstTurn,
     prompt: turn.cleanText,
     text: plan?.text || "",
+    preparedAt: now.getTime(),
     // Preview is intentionally data-only. Only actual mutation/delivery can
     // commit the matching plan, not a caller that has merely built a file.
   };
@@ -334,6 +336,12 @@ export function findLastUserMessage(messages) {
 /**
  * Extract text content from a message object.
  */
+function isMessageTextPart(part) {
+  if (typeof part === "string") return true;
+  return Boolean(part && typeof part.text === "string" &&
+    (part.type == null || ["text", "input_text", "output_text"].includes(part.type)));
+}
+
 export function extractMessageText(message) {
   if (!message) {
     return "";
@@ -345,15 +353,8 @@ export function extractMessageText(message) {
 
   if (Array.isArray(message.content)) {
     return message.content
-      .map((part) => {
-        if (typeof part === "string") {
-          return part;
-        }
-        if (part && typeof part.text === "string") {
-          return part.text;
-        }
-        return "";
-      })
+      .filter(isMessageTextPart)
+      .map(part => typeof part === "string" ? part : part.text)
       .join("\n");
   }
 
@@ -378,7 +379,20 @@ export function setMessageText(message, text) {
   }
 
   if (Array.isArray(message.content)) {
-    message.content = [{ type: "text", text }];
+    // Only rewrite text. A native message may also carry file/image parts;
+    // replacing the entire content array would silently remove attachments.
+    let replaced = false;
+    const parts = [];
+    for (const part of message.content) {
+      if (!isMessageTextPart(part)) {
+        parts.push(part);
+      } else if (!replaced) {
+        parts.push(typeof part === "string" ? { type: "text", text } : { ...part, text });
+        replaced = true;
+      }
+    }
+    if (!replaced) parts.unshift({ type: "text", text });
+    message.content = parts;
     return;
   }
 
