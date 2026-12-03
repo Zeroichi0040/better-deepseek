@@ -73,139 +73,28 @@ function stripConfigSyncFromMessages(messages) {
 export function mutatePayload(payload, state, options = {}) {
   const preview = Boolean(options?.preview);
   const now = options?.now instanceof Date ? options.now : undefined;
-  if (!state.sessionUserMsgCounts) state.sessionUserMsgCounts = {};
+  if (!preview && !state.sessionUserMsgCounts) state.sessionUserMsgCounts = {};
 
   const messages = resolveMessageArray(payload);
-  const conversationId = resolveConversationId(payload);
-
-  let userMsgCount = 1;
-  let isFirstTurn = true;
-  if (messages && messages.length > 0) {
-    userMsgCount = messages.filter(m => {
-      const role = String(m.role || m.author || "").toLowerCase();
-      return role === "user" || role === "human";
-    }).length;
-    isFirstTurn = userMsgCount <= 1 && messages.length <= 1;
-    if (!preview) state.sessionUserMsgCounts[conversationId] = userMsgCount;
-  } else if (typeof payload.prompt === "string") {
-    const isFirstMessageEdit = payload.message_id === 1 || payload.parent_message_id == null;
-    isFirstTurn = isFirstMessageEdit;
-    if (isFirstMessageEdit) {
-      userMsgCount = 1;
-    } else if (state.sessionUserMsgCounts[conversationId] > 0) {
-      userMsgCount = state.sessionUserMsgCounts[conversationId] + 1;
-    } else {
-      // Estimate prior turns after a page reload so interval schedules remain consistent.
-      userMsgCount = estimatePriorUserTurns(payload) + 1;
-    }
-    if (!preview) state.sessionUserMsgCounts[conversationId] = userMsgCount;
-  }
-
   let changed = false;
-  let target = null;
 
-  // A transfer block is ~10 KB of base64 and belongs to exactly one turn. It
-  // stays in the stored history — that is the whole point, the other device
-  // reads it from there — but re-sending it on every later turn would burn the
-  // same tokens forever. Only the outgoing body is trimmed; the server's copy
-  // is untouched, so the card keeps working on the next device.
+  // A transfer belongs to a single turn; do not send older transfer blocks
+  // again when the host supplies the complete message history.
   if (messages && messages.length > 0) {
     changed = stripConfigSyncFromMessages(messages) || changed;
   }
 
-  if (messages && messages.length > 0) {
-    target = findLastUserMessage(messages) || messages[messages.length - 1];
-    const currentText = extractMessageText(target);
+  const turn = resolveInstructionTurn(payload, state);
+  const { conversationId, userMsgCount, isFirstTurn, target, currentText, cleanText } = turn;
+  if (!preview && turn.hasTurn) state.sessionUserMsgCounts[conversationId] = userMsgCount;
 
-    if (currentText) {
-      const cleanText = stripInjectedBlocks(currentText);
-
-      // If we are about to check if we need to inject the system prompt,
-      // we check if it already exists in the history (excluding the target if we just cleaned it).
-      const historyHasPrompt = hasSystemPromptInHistory(messages, target);
-      let forceSystemPrompt = false;
-
-      const freq = state.config.systemPromptInjectionFrequency || "first";
-
-      if (freq === "always") {
-        forceSystemPrompt = true;
-      } else if (freq === "every_x") {
-        const interval = state.config.systemPromptInjectionInterval || 3;
-
-        if ((userMsgCount - 1) % interval === 0) {
-          forceSystemPrompt = true;
-        } else if (!historyHasPrompt) {
-          // Fallback if somehow there is no prompt in history at all
-          forceSystemPrompt = true;
-        }
-      } else {
-        // "first" - DO NOT inject system prompt or skills mid-conversation in existing chats!
-        forceSystemPrompt = !historyHasPrompt;
-        if (messages.length > 1) {
-          forceSystemPrompt = false;
-        } else if (state.hasInjected && state.hasInjected(conversationId)) {
-          // Fallback for length == 1 (e.g., F5 then sending first message)
-          forceSystemPrompt = false;
-        }
-      }
-
-      const instructionStage = matchingInstructionStage(state, cleanText, isFirstTurn);
-      const prefix = buildHiddenPrefix(
-        cleanText,
-        conversationId,
-        state,
-        forceSystemPrompt,
-        messages,
-        target,
-        { preview, now: instructionStage?.now ?? now, userMsgCount, isFirstMessage: isFirstTurn }
-      );
-      const useInstructionFile = resolveInstructionFileDelivery(state, instructionStage, preview);
-
-      if (!preview) {
-        window.dispatchEvent(new CustomEvent("bds:mutation-applied", {
-          detail: JSON.stringify({ conversationId, injectedText: useInstructionFile ? "" : prefix || "", userPrompt: cleanText })
-        }));
-      }
-
-      if (prefix && !useInstructionFile) {
-        setMessageText(target, `${prefix}\n\n${cleanText}`);
-        changed = true;
-      } else if (cleanText !== currentText) {
-        setMessageText(target, cleanText);
-        changed = true;
-      }
-    }
-  } else if (typeof payload.prompt === "string") {
-    const cleanText = stripInjectedBlocks(payload.prompt);
-
-    // For single prompt requests (like edits or standalone calls):
-    const isFirstMessageEdit = payload.message_id === 1 || payload.parent_message_id == null;
-    const freq = state.config.systemPromptInjectionFrequency || "first";
-
-    let forceSystemPrompt = false;
-    if (freq === "always") {
-      forceSystemPrompt = true;
-    } else if (freq === "every_x") {
-      const interval = state.config.systemPromptInjectionInterval || 3;
-      if (isFirstMessageEdit) {
-        forceSystemPrompt = true;
-      } else if ((userMsgCount - 1) % interval === 0) {
-        forceSystemPrompt = true;
-      }
-    } else {
-      forceSystemPrompt = isFirstMessageEdit;
-    }
-
+  if (turn.hasText) {
     const instructionStage = matchingInstructionStage(state, cleanText, isFirstTurn);
-    const prefix = buildHiddenPrefix(
-      cleanText,
-      conversationId,
-      state,
-      forceSystemPrompt,
-      null,
-      null,
-      { preview, now: instructionStage?.now ?? now, userMsgCount, isFirstMessage: isFirstTurn }
-    );
+    const plan = buildTurnInstructionPlan(turn, state, instructionStage?.now ?? now);
+    // Preserve the original inline/experimental path until verified native
+    // attachment delivery is wired in. Preparation itself is non-consuming.
+    if (!preview) plan.commit();
+    const prefix = plan.text;
     const useInstructionFile = resolveInstructionFileDelivery(state, instructionStage, preview);
     if (!preview) {
       window.dispatchEvent(new CustomEvent("bds:mutation-applied", {
@@ -213,11 +102,10 @@ export function mutatePayload(payload, state, options = {}) {
       }));
     }
 
-    if (prefix && !useInstructionFile) {
-      payload.prompt = `${prefix}\n\n${cleanText}`;
-      changed = true;
-    } else if (cleanText !== payload.prompt) {
-      payload.prompt = cleanText;
+    const nextText = prefix && !useInstructionFile ? `${prefix}\n\n${cleanText}` : cleanText;
+    if (nextText !== currentText || (prefix && !useInstructionFile)) {
+      if (target) setMessageText(target, nextText);
+      else payload.prompt = nextText;
       changed = true;
     }
   }
@@ -292,6 +180,103 @@ export function mutatePayload(payload, state, options = {}) {
   }
 
   return { changed, payload };
+}
+
+/**
+ * Resolve the same turn context for preview/preparation and actual mutation.
+ * Does not advance counters, consume one-shot state, or change the payload.
+ */
+export function resolveInstructionTurn(payload, state) {
+  const messages = resolveMessageArray(payload);
+  const conversationId = resolveConversationId(payload);
+  const hasMessages = Boolean(messages && messages.length > 0);
+  const hasPrompt = typeof payload.prompt === "string";
+  let userMsgCount = 1;
+  let isFirstTurn = true;
+  let target = null;
+  let currentText = "";
+  let forceSystemPrompt = false;
+  const freq = state.config.systemPromptInjectionFrequency || "first";
+  const interval = state.config.systemPromptInjectionInterval || 3;
+
+  if (hasMessages) {
+    userMsgCount = messages.filter(m => {
+      const role = String(m.role || m.author || "").toLowerCase();
+      return role === "user" || role === "human";
+    }).length;
+    isFirstTurn = userMsgCount <= 1 && messages.length <= 1;
+    target = findLastUserMessage(messages) || messages[messages.length - 1];
+    currentText = extractMessageText(target);
+    const historyHasPrompt = hasSystemPromptInHistory(messages, target);
+    if (freq === "always") {
+      forceSystemPrompt = true;
+    } else if (freq === "every_x") {
+      forceSystemPrompt = (userMsgCount - 1) % interval === 0 || !historyHasPrompt;
+    } else {
+      forceSystemPrompt = !historyHasPrompt;
+      if (messages.length > 1 || state.hasInjected?.(conversationId)) {
+        forceSystemPrompt = false;
+      }
+    }
+  } else if (hasPrompt) {
+    isFirstTurn = payload.message_id === 1 || payload.parent_message_id == null;
+    if (!isFirstTurn) {
+      const previousCount = state.sessionUserMsgCounts?.[conversationId];
+      userMsgCount = previousCount > 0 ? previousCount + 1 : estimatePriorUserTurns(payload) + 1;
+    }
+    currentText = payload.prompt;
+    if (freq === "always") {
+      forceSystemPrompt = true;
+    } else if (freq === "every_x") {
+      forceSystemPrompt = isFirstTurn || (userMsgCount - 1) % interval === 0;
+    } else {
+      forceSystemPrompt = isFirstTurn;
+    }
+  }
+
+  return {
+    messages: hasMessages ? messages : null,
+    conversationId,
+    userMsgCount,
+    isFirstTurn,
+    target,
+    currentText,
+    cleanText: stripInjectedBlocks(currentText),
+    forceSystemPrompt,
+    hasTurn: hasMessages || hasPrompt,
+    hasText: hasMessages ? Boolean(currentText) : hasPrompt,
+  };
+}
+
+function buildTurnInstructionPlan(turn, state, now) {
+  return planHiddenPrefix(
+    turn.cleanText, turn.conversationId, state, turn.forceSystemPrompt,
+    turn.messages, turn.target,
+    { now, userMsgCount: turn.userMsgCount, isFirstMessage: turn.isFirstTurn },
+  );
+}
+
+/**
+ * Prepare the exact instruction text for a JSON chat payload without changing
+ * the original payload or any injection state. This is also the boundary
+ * future native-attachment preparation uses. Callers must validate a fresh
+ * plan for the actual outgoing turn before marking file delivery successful.
+ */
+export function preparePayloadInstructions(payload, state, options = {}) {
+  const copy = JSON.parse(JSON.stringify(payload));
+  const messages = resolveMessageArray(copy);
+  if (messages?.length) stripConfigSyncFromMessages(messages);
+  const turn = resolveInstructionTurn(copy, state);
+  const plan = turn.hasText ? buildTurnInstructionPlan(turn, state, options.now) : null;
+  return {
+    conversationId: turn.conversationId,
+    userMsgCount: turn.userMsgCount,
+    isFirstTurn: turn.isFirstTurn,
+    prompt: turn.cleanText,
+    text: plan?.text || "",
+    // Preview is intentionally data-only. Only actual mutation/delivery can
+    // commit the matching plan, not a caller that has merely built a file.
+  };
 }
 
 /**

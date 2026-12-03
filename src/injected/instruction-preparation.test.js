@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from "vitest";
-import { buildHiddenPrefix, planHiddenPrefix } from "./payload-mutator.js";
+import { buildHiddenPrefix, planHiddenPrefix, preparePayloadInstructions, mutatePayload } from "./payload-mutator.js";
 
 function makeState() {
   return {
@@ -80,7 +80,8 @@ describe("instruction preparation", () => {
     expect(plan.text).not.toContain("FIRST");
     expect(state.markEntryInjected).not.toHaveBeenCalled();
     plan.commit();
-    expect(state.markEntryInjected).toHaveBeenCalledExactlyOnceWith("s1", "always");
+    expect(state.markEntryInjected).toHaveBeenCalledTimes(1);
+    expect(state.markEntryInjected).toHaveBeenCalledWith("s1", "always");
   });
 
   it("defers starting a research run until commit", () => {
@@ -101,5 +102,82 @@ describe("instruction preparation", () => {
     } finally {
       window.removeEventListener("bds:deep-research-started", listener);
     }
+  });
+});
+
+describe("payload instruction planning", () => {
+  const makeOrdinaryState = () => {
+    const state = makeState();
+    state.pendingConfigSync = null;
+    state.pendingQuoteContext = null;
+    state.isNextVoiceMessage = false;
+    state.config.activeCharacter = null;
+    return state;
+  };
+
+  it.each([
+    { chat_session_id: "s1", parent_message_id: null, prompt: "hello" },
+    { chat_session_id: "s1", messages: [{ role: "user", content: "hello" }] },
+    { chat_session_id: "s1", data: { messages: [{ role: "user", content: "hello" }] } },
+    { chat_session_id: "s1", chat: { messages: [{ role: "user", content: "hello" }] } },
+  ])("prepares the same first-turn text as inline mutation (%j)", (input) => {
+    const state = makeOrdinaryState();
+    const payload = JSON.parse(JSON.stringify(input));
+    const now = new Date("2026-12-02T00:00:00Z");
+    const plan = preparePayloadInstructions(payload, state, { now });
+    expect(payload).toEqual(input);
+    expect(plan.prompt).toBe("hello");
+    expect(plan.text).toContain("CORE_SYS");
+    expect(plan.isFirstTurn).toBe(true);
+    expect(state.sessionUserMsgCounts).toEqual({});
+    expect(state.markInjected).not.toHaveBeenCalled();
+    mutatePayload(payload, state, { now });
+    const actual = payload.prompt ?? payload.messages?.[0].content ??
+      payload.data?.messages[0].content ?? payload.chat?.messages[0].content;
+    expect(actual).toBe(plan.text + "\n\nhello");
+    expect(state.markInjected).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses the same interval and cached turn count for subsequent messages", () => {
+    const state = makeOrdinaryState();
+    state.config.systemPromptInjectionFrequency = "every_x";
+    state.config.systemPromptInjectionInterval = 3;
+    state.sessionUserMsgCounts.s1 = 3;
+    const input = { chat_session_id: "s1", parent_message_id: 6, prompt: "Turn four" };
+    const plan = preparePayloadInstructions(input, state);
+    expect(plan.userMsgCount).toBe(4);
+    expect(plan.isFirstTurn).toBe(false);
+    expect(plan.text).toContain("CORE_SYS");
+    expect(state.sessionUserMsgCounts.s1).toBe(3);
+    mutatePayload(input, state);
+    expect(input.prompt).toBe(plan.text + "\n\nTurn four");
+    expect(state.sessionUserMsgCounts.s1).toBe(4);
+  });
+
+  it("does not mutate history while removing old transfer blocks from a preview", () => {
+    const state = makeOrdinaryState();
+    const input = { chat_session_id: "s1", messages: [
+      { role: "user", content: "<BDS:CONFIG>old</BDS:CONFIG> first" },
+      { role: "assistant", content: "reply" },
+      { role: "user", content: "follow up" },
+    ] };
+    const snapshot = JSON.parse(JSON.stringify(input));
+    const plan = preparePayloadInstructions(input, state);
+    expect(plan.prompt).toBe("follow up");
+    expect(plan.isFirstTurn).toBe(false);
+    expect(plan.text).not.toContain("CORE_SYS");
+    expect(input).toEqual(snapshot);
+    expect(state.sessionUserMsgCounts).toEqual({});
+  });
+
+  it("does not allocate the turn counter on preview", () => {
+    const state = makeOrdinaryState();
+    delete state.sessionUserMsgCounts;
+    const input = { chat_session_id: "s1", parent_message_id: null, prompt: "hello" };
+    preparePayloadInstructions(input, state);
+    expect(state.sessionUserMsgCounts).toBeUndefined();
+    mutatePayload(input, state, { preview: true });
+    expect(state.sessionUserMsgCounts).toBeUndefined();
+    expect(state.markInjected).not.toHaveBeenCalled();
   });
 });
