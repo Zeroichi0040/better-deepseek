@@ -425,7 +425,7 @@ export function hasSystemPromptInHistory(messages, excludeTarget = null) {
  * Build the hidden prefix that gets prepended to the user message.
  * Contains: system prompt (if missing or session start), skills, and memory calls.
  */
-export function buildHiddenPrefix(
+export function planHiddenPrefix(
   userPrompt,
   conversationId,
   state,
@@ -434,9 +434,9 @@ export function buildHiddenPrefix(
   excludeTarget = null,
   options = {}
 ) {
-  const preview = Boolean(options?.preview);
-  const now = options?.now instanceof Date ? options.now : undefined;
+  const now = options?.now instanceof Date ? options.now : new Date();
   const blocks = [];
+  const effects = [];
 
   if (state.config?.isLiveMode) {
     blocks.push(`<BetterDeepSeek>\n${LIVE_MODE_SYSTEM_PROMPT}\n</BetterDeepSeek>`);
@@ -446,10 +446,17 @@ export function buildHiddenPrefix(
     userPrompt,
     conversationId,
     state,
-    preview
+    true
   );
   if (deepResearchBlock) {
     blocks.push(deepResearchBlock);
+    const research = state.config.deepResearch;
+    const runId = research.runId;
+    effects.push(() => {
+      if (state.config?.deepResearch !== research || !research.enabled || research.runId !== runId) return;
+      research.enabled = false;
+      emitDeepResearchStarted(runId, conversationId, userPrompt);
+    });
   }
 
   const deepCodeBlock = buildDeepCodeBlock(state);
@@ -460,15 +467,15 @@ export function buildHiddenPrefix(
   const harnessReportBlock = buildHarnessReportBlock(state);
   if (harnessReportBlock) {
     blocks.push(harnessReportBlock);
-    if (!preview) {
-      // Clear pending report once consumed
-      if (state.config?.deepCode) {
-        state.config.deepCode.pendingReport = null;
-      }
+    const deepCode = state.config?.deepCode;
+    const report = deepCode?.pendingReport;
+    effects.push(() => {
+      if (state.config?.deepCode !== deepCode || deepCode?.pendingReport !== report) return;
+      if (deepCode) deepCode.pendingReport = null;
       if (typeof window !== "undefined") {
         window.dispatchEvent(new CustomEvent("bds:clear-harness-report"));
       }
-    }
+    });
   }
 
   // In Live mode, only LIVE_MODE_SYSTEM_PROMPT is injected — the main system prompt (DEFAULT_SYSTEM_PROMPT) is suppressed
@@ -476,7 +483,7 @@ export function buildHiddenPrefix(
     const entries = state.config.systemPromptEntries || [];
     if (entries.length > 0) {
       const userMsgCount =
-        options?.userMsgCount ?? state.sessionUserMsgCounts[conversationId] ?? 1;
+        options?.userMsgCount ?? state.sessionUserMsgCounts?.[conversationId] ?? 1;
       const isFirstMessage =
         typeof options?.isFirstMessage === "boolean"
           ? options.isFirstMessage
@@ -485,9 +492,8 @@ export function buildHiddenPrefix(
         if (!entry.content.trim()) continue;
         if (evaluateEntrySchedule(entry, userMsgCount, conversationId, state, isFirstMessage)) {
           blocks.push(`<BetterDeepSeek>\n${entry.content.trim()}\n</BetterDeepSeek>`);
-          if (!preview && state.markEntryInjected) {
-            state.markEntryInjected(conversationId, entry.id);
-          }
+          const entryId = entry.id;
+          effects.push(() => state.markEntryInjected?.(conversationId, entryId));
         }
       }
     } else {
@@ -500,9 +506,7 @@ export function buildHiddenPrefix(
         blocks.push(
           `<BetterDeepSeek>\n${state.config.systemPrompt.trim()}\n</BetterDeepSeek>`
         );
-        if (!preview && state.markInjected) {
-          state.markInjected(conversationId);
-        }
+        effects.push(() => state.markInjected?.(conversationId));
       }
     }
 
@@ -561,19 +565,18 @@ export function buildHiddenPrefix(
       const characterBlock = buildCharacterBlock(state);
       if (characterBlock) {
         blocks.push(characterBlock);
-        if (!preview) {
-          if (state.setLastChar) {
-            state.setLastChar(conversationId, activeChar.name);
-          }
-          state.currentSessionChar = activeChar.name;
-        }
+        const characterName = activeChar.name;
+        effects.push(() => {
+          state.setLastChar?.(conversationId, characterName);
+          state.currentSessionChar = characterName;
+        });
       }
     }
   }
 
   if (state.isNextVoiceMessage) {
     blocks.push(`<BetterDeepSeek>User send this message using voice recorder tool.</BetterDeepSeek>`);
-    if (!preview) state.isNextVoiceMessage = false;
+    effects.push(() => { state.isNextVoiceMessage = false; });
   }
 
   // Excerpt the user picked from an earlier answer. Consumed here so it can
@@ -582,10 +585,12 @@ export function buildHiddenPrefix(
   const quoteBlock = buildQuoteContextBlock(state.pendingQuoteContext);
   if (quoteBlock) {
     blocks.push(quoteBlock);
-    if (!preview) {
+    const quote = state.pendingQuoteContext;
+    effects.push(() => {
+      if (state.pendingQuoteContext !== quote) return;
       state.pendingQuoteContext = null;
       notifyQuoteContextConsumed();
-    }
+    });
   }
 
   // Inject project context if first turn OR if project changed
@@ -644,13 +649,37 @@ export function buildHiddenPrefix(
   if (configSyncBlock) {
     blocks.push(CONFIG_SYNC_NOTE);
     blocks.push(configSyncBlock);
-    if (!preview) {
+    const configSync = state.pendingConfigSync;
+    effects.push(() => {
+      if (state.pendingConfigSync !== configSync) return;
       state.pendingConfigSync = null;
       notifyConfigSyncConsumed();
-    }
+    });
   }
 
-  return blocks.join("\n\n");
+  let committed = false;
+  return {
+    text: blocks.join("\n\n"),
+    // Commit only the effects belonging to this plan, and only once. A caller
+    // preparing an asynchronous attachment must revalidate the current turn
+    // and content before committing; generating or uploading a file is not a send.
+    commit() {
+      if (committed) return false;
+      committed = true;
+      for (const effect of effects) effect();
+      return true;
+    },
+  };
+}
+
+/**
+ * Compatibility wrapper for current inline injection and existing previews.
+ * Future file delivery can prepare a plan without consuming one-shot context.
+ */
+export function buildHiddenPrefix(userPrompt, conversationId, state, forceSystemPrompt = false, messages = null, excludeTarget = null, options = {}) {
+  const plan = planHiddenPrefix(userPrompt, conversationId, state, forceSystemPrompt, messages, excludeTarget, options);
+  if (!options?.preview) plan.commit();
+  return plan.text;
 }
 
 /**
